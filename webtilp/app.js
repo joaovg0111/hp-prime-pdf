@@ -5701,6 +5701,7 @@ function applyActiveFamilyUiState(options = {}) {
         appFolderButton.classList.toggle('hidden', !isHPPrimeActive());
         appFolderButton.textContent = t('hp_prime_choose_app_folder');
     }
+    document.getElementById('pdfPanel')?.classList.toggle('hidden', !isHPPrimeActive());
     if (state?.activeFamily === 'sharp') {
         setSharpUiState();
     } else if (isHPPrimeActive()) {
@@ -8724,6 +8725,64 @@ function getDroppedFiles(event) {
 // CK's .hpappdir representation stores the three core sections separately.
 // The calculator receives one APP payload: BE lengths, unchanged core bytes,
 // then resource sections containing a NUL-terminated UTF-16LE name and bytes.
+// Some .hpappprgm files (TI-Planet's, for one) hold records: variable table, name, flags, source.
+// The calculator needs the source text; sent unchanged, it keeps only the first few bytes.
+function hpPrimeProgramText(data) {
+    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    const records = [];
+    let at = 0;
+    while (at + 4 <= data.length) {
+        const length = view.getUint32(at, true);
+        if (!length || length > data.length - at - 4) return data;
+        records.push(data.subarray(at + 4, at + 4 + length));
+        at += 4 + length;
+    }
+    if (at !== data.length || records.length < 2) return data;
+    const decoder = new TextDecoder('utf-16le');
+    let source = decoder.decode(records[records.length - 1]).replace(/\0+$/, '');
+    // Declare the global variables named in the table, as the matching .hpprgm does
+    for (const [, name] of decoder.decode(records[0].subarray(12)).matchAll(/0([A-Za-z_]\w*)/g)) {
+        source = source.replace(new RegExp('^' + name + ':=', 'm'), 'LOCAL ' + name + ':=');
+    }
+    source += '\0';
+    const out = new Uint8Array(source.length * 2);
+    for (let i = 0; i < source.length; i++) new DataView(out.buffer).setUint16(2 * i, source.charCodeAt(i), true);
+    return out;
+}
+
+// Turn a .zip into what can be sent: each .hpappdir inside becomes one app, other files stay files
+async function expandHPPrimeZips(files) {
+    const result = [];
+    for (const file of files) {
+        if (!/\.zip$/i.test(file.name)) { result.push(file); continue; }
+        const data = new Uint8Array(await file.arrayBuffer()), view = new DataView(data.buffer), apps = new Map();
+        let end = data.length - 22;
+        while (end >= 0 && view.getUint32(end, true) !== 0x06054b50) end--;
+        if (end < 0) throw new Error(file.name + ' is not a zip file');
+        let at = view.getUint32(end + 16, true);
+        for (let n = view.getUint16(end + 10, true); n > 0; n--) {
+            const method = view.getUint16(at + 10, true), size = view.getUint32(at + 20, true);
+            const nameLength = view.getUint16(at + 28, true), local = view.getUint32(at + 42, true);
+            const path = new TextDecoder().decode(data.subarray(at + 46, at + 46 + nameLength));
+            at += 46 + nameLength + view.getUint16(at + 30, true) + view.getUint16(at + 32, true);
+            if (path.endsWith('/') || path.startsWith('__MACOSX')) continue;
+            const start = local + 30 + view.getUint16(local + 26, true) + view.getUint16(local + 28, true);
+            let body = data.subarray(start, start + size);
+            if (method === 8) body = new Uint8Array(await new Response(new Blob([body]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer());
+            else if (method !== 0) throw new Error('Unsupported zip compression in ' + file.name);
+            const parts = path.split('/'), inner = new File([body], parts.pop()), folder = parts.pop();
+            if (folder && /\.hpappdir$/i.test(folder)) {
+                if (!apps.has(folder)) apps.set(folder, []);
+                apps.get(folder).push(inner);
+            } else {
+                result.push(inner);
+            }
+        }
+        for (const [folder, contents] of apps) result.push(await packHPPrimeAppDirectory(folder, contents));
+    }
+    return result;
+}
+
 async function packHPPrimeAppDirectory(folder, files) {
     const invalid = () => new Error(tFormat('hp_prime_app_folder_invalid', { folder }));
     if (!/\.hpappdir$/i.test(folder)) throw invalid();
@@ -8753,7 +8812,8 @@ async function packHPPrimeAppDirectory(folder, files) {
     const view = new DataView(bytes.buffer);
     let offset = 0;
     for (const file of cores) {
-        const data = file ? new Uint8Array(await file.arrayBuffer()) : new Uint8Array();
+        let data = file ? new Uint8Array(await file.arrayBuffer()) : new Uint8Array();
+        if (file === cores[2]) data = hpPrimeProgramText(data);
         view.setUint32(offset, data.length, false);
         offset += 4;
         bytes.set(data, offset);
@@ -8771,7 +8831,7 @@ async function packHPPrimeAppDirectory(folder, files) {
         bytes.set(data, offset);
         offset += data.length;
     }
-    const result = new File([bytes], appName + '.hpapp', { type: 'application/octet-stream' });
+    const result = new File([bytes.subarray(0, offset)], appName + '.hpapp', { type: 'application/octet-stream' });
     result.hpAppDirectory = true;
     return result;
 }
@@ -10842,6 +10902,15 @@ async function sendCasioFlashFiles(drive, files, directory, receipt) {
 }
 
 async function sendSelectedFiles(receipt) {
+    if (isHPPrimeActive() && state.selectedFiles.some(file => /\.zip$/i.test(file.name))) {
+        try {
+            state.selectedFiles = await expandHPPrimeZips(state.selectedFiles);
+            log('Unzipped: ' + state.selectedFiles.map(file => file.name).join(', '));
+        } catch (error) {
+            logError(error);
+            return;
+        }
+    }
     const files = state.selectedFiles.length
         ? state.selectedFiles
         : Array.from(els.fileInput.files || []);
@@ -14386,3 +14455,206 @@ async function receiveSharpDump(includeBoot, receipt) {
         triggerDownload(result.filename + '.json', JSON.stringify(result.manifest, null, 2));
     });
 }
+
+// ---- PDF / image -> HP Prime apps (added to WebTILP) ----
+// Converter and viewer (viewer source below is our own). Container layout: 68-byte app descriptor + plain UTF-16LE program.
+(() => {
+    const DESC = 'DAAAAAsAAAAAAAAAAAAAAAQAAAAAAAAAKAAAAAoAAAAAAAAAAAAAAAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAQE=';
+    const VIEWER = "#pragma mode( separator(.,;) integer(h64) )\nLOCAL pgn:=1;\nLOCAL zmv:=320;\nLOCAL vxp:=0;\nLOCAL vyp:=0;\nLOCAL nxt:=\"\";\nNPG() BEGIN RETURN __N__; END;\nPRVAPP() BEGIN RETURN \"__PREV__\"; END;\nNXTAPP() BEGIN RETURN \"__NEXT__\"; END;\nLOADPG() BEGIN G1:=AFiles(\"S\"+STRING(pgn)+\".png\"); DIMGROB_P(G3,0,0); END;\nPGH(w) BEGIN RETURN IP(w*GROBH_P(G1)/GROBW_P(G1)); END;\nSHOWPG()\nBEGIN\n LOCAL sc,vw,vh,dx,dy;\n vxp:=IP(MAX(0,MIN(vxp,zmv-320))); vyp:=IP(MAX(0,MIN(vyp,PGH(zmv)-240)));\n vw:=MIN(320,zmv); vh:=MIN(240,PGH(zmv)); dx:=IP((320-vw)/2); dy:=IP((240-vh)/2);\n RECT_P(G2,0,0,320,240,RGB(64,64,64),RGB(64,64,64));\n IF zmv>320 THEN\n  IF GROBW_P(G3)<10 THEN G3:=AFiles(\"B\"+STRING(pgn)+\".png\"); END;\n  sc:=GROBW_P(G3)/zmv;\n  BLIT_P(G2,dx,dy,dx+vw,dy+vh,G3,vxp*sc,vyp*sc,(vxp+vw)*sc,(vyp+vh)*sc);\n ELSE\n  sc:=GROBW_P(G1)/zmv;\n  BLIT_P(G2,dx,dy,dx+vw,dy+vh,G1,vxp*sc,vyp*sc,(vxp+vw)*sc,(vyp+vh)*sc);\n END;\n TEXTOUT_P(STRING(pgn)+\"/\"+STRING(NPG()),G2,262,228,1,RGB(0,0,0),56,RGB(255,255,200));\n BLIT_P(G0,G2);\nEND;\nGOPG(n,lst)\nBEGIN\n IF n>=1 AND n<=NPG() THEN\n  pgn:=n; LOADPG(); vxp:=0; vyp:=0;\n  IF lst THEN vyp:=100000; END;\n ELSE\n  IF n>NPG() THEN nxt:=NXTAPP(); END;\n  IF n<1 THEN nxt:=PRVAPP(); END;\n END;\nEND;\nZOOMAT(nz,fx,fy)\nBEGIN\n LOCAL cx,cy,old;\n old:=zmv;\n nz:=IP(MAX(MIN(320,240*GROBW_P(G1)/GROBH_P(G1)),MIN(nz,__HD__)));\n cx:=vxp+fx-MAX(0,(320-old)/2); cy:=vyp+fy-MAX(0,(240-PGH(old))/2);\n vxp:=cx*nz/old-fx; vyp:=cy*nz/old-fy; zmv:=nz;\nEND;\nSCREENDN()\nBEGIN\n IF vyp>=PGH(zmv)-240 THEN GOPG(pgn+1,0); ELSE vyp:=vyp+210; END;\nEND;\nHELPBOX()\nBEGIN\n RECT_P(G0,20,30,300,210,RGB(0,0,0),RGB(255,255,255));\n TEXTOUT_P(\"Arrows: scroll (hold)\",G0,32,40,2);\n TEXTOUT_P(\"Enter: next screen\",G0,32,58,2);\n TEXTOUT_P(\"+ / -: next / previous page\",G0,32,76,2);\n TEXTOUT_P(\"x and divide: zoom\",G0,32,94,2);\n TEXTOUT_P(\"5: fit width   0: whole page\",G0,32,112,2);\n TEXTOUT_P(\"Num: go to page\",G0,32,130,2);\n TEXTOUT_P(\"Touch: drag and pinch\",G0,32,148,2);\n TEXTOUT_P(\"Tap top/bottom: screen up/down\",G0,32,166,2);\n TEXTOUT_P(\"Esc: quit. Press any key\",G0,32,188,2);\n WHILE GETKEY==-1 DO WAIT(0.05); END;\nEND;\nASKPG()\nBEGIN\n LOCAL n;\n n:=pgn;\n IF INPUT(n,\"Go to page\",\"Page:\",\"\",pgn) THEN\n  GOPG(MAX(1,MIN(IP(n),NPG())),0);\n END;\nEND;\nREADER()\nBEGIN\n LOCAL ky,tx,ty,t2,u2,dist;\n LOCAL d0:=0,z0,lx:=-1,ly,sx,sy;\n LOCAL ox,oy,mx,my,drg:=0,hold:=1;\n LOCAL gx,gy;\n nxt:=\"\";\n DIMGROB_P(G2,320,240); LOADPG(); SHOWPG();\n REPEAT\n  ky:=GETKEY;\n  IF NOT(ky==-1) THEN\n   IF ky==2 THEN vyp:=vyp-40; END;\n   IF ky==12 THEN vyp:=vyp+40; END;\n   IF ky==7 THEN vxp:=vxp-40; END;\n   IF ky==8 THEN vxp:=vxp+40; END;\n   IF ky==30 THEN SCREENDN(); END;\n   IF ky==50 THEN GOPG(pgn+1,0); END;\n   IF ky==45 THEN GOPG(pgn-1,0); END;\n   IF ky==40 THEN ZOOMAT(zmv*1.4,160,120); END;\n   IF ky==35 THEN ZOOMAT(zmv/1.4,160,120); END;\n   IF ky==38 THEN zmv:=320; vxp:=0; END;\n   IF ky==47 THEN ZOOMAT(1,160,120); END;\n   IF ky==11 THEN ASKPG(); hold:=1; END;\n   IF ky==3 THEN HELPBOX(); hold:=1; END;\n   SHOWPG();\n  ELSE\n   mx:=0; my:=0;\n   IF ISKEYDOWN(2) THEN my:=-24; END;\n   IF ISKEYDOWN(12) THEN my:=24; END;\n   IF ISKEYDOWN(7) THEN mx:=-24; END;\n   IF ISKEYDOWN(8) THEN mx:=24; END;\n   IF mx<>0 OR my<>0 THEN vxp:=vxp+mx; vyp:=vyp+my; SHOWPG(); END;\n  END;\n  tx:=MOUSE(0); t2:=MOUSE(5);\n  IF tx<0 AND t2<0 THEN\n   IF lx>=0 AND hold==0 AND drg==0 THEN\n    IF sy>120 THEN vyp:=vyp+210; ELSE vyp:=vyp-210; END;\n    SHOWPG();\n   END;\n   lx:=-1; d0:=0; drg:=0; hold:=0;\n  ELSE\n   IF tx>=0 AND t2>=0 THEN\n    ty:=MOUSE(1); u2:=MOUSE(6);\n    dist:=ABS(tx-t2)+ABS(ty-u2);\n    IF d0==0 THEN d0:=MAX(dist,20); z0:=zmv;\n    ELSE\n     IF ABS(z0*dist/d0-zmv)>8 THEN ZOOMAT(z0*dist/d0,(tx+t2)/2,(ty+u2)/2); SHOWPG(); END;\n    END;\n    hold:=1;\n   ELSE\n    IF hold==0 AND tx>=0 THEN\n     ty:=MOUSE(1);\n     gx:=MOUSE(2); gy:=MOUSE(3);\n     IF lx<0 OR gx<>sx OR gy<>sy THEN\n      sx:=gx; sy:=gy; lx:=gx; ly:=gy; ox:=vxp; oy:=vyp; drg:=0;\n     END;\n     IF ABS(tx-sx)>8 OR ABS(ty-sy)>8 THEN drg:=1; END;\n     IF drg==1 AND (tx<>lx OR ty<>ly) THEN\n      vxp:=vxp-(tx-lx); vyp:=vyp-(ty-ly); lx:=tx; ly:=ty; SHOWPG();\n     END;\n    END;\n   END;\n  END;\n  WAIT(0.01);\n UNTIL ky==4 OR nxt<>\"\";\n DIMGROB_P(G1,0,0); DIMGROB_P(G2,0,0); DIMGROB_P(G3,0,0);\n IF nxt<>\"\" THEN STARTAPP(nxt); END;\nEND;\nVIEW \"Help\",START()\nBEGIN\n READER(); STARTVIEW(6,1);\nEND;\nPlot() BEGIN READER(); END;\nPlotSetup() BEGIN Plot(); END;\n";
+    const PDFJS = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/';
+    const loaded = {};
+    const loadScript = src => loaded[src] || (loaded[src] = new Promise((ok, no) => {
+        const s = document.createElement('script');
+        s.src = src; s.onload = ok; s.onerror = () => no(new Error('Could not load ' + src));
+        document.head.append(s);
+    }));
+    const b64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+    const u32 = v => new Uint8Array([v & 255, (v >>> 8) & 255, (v >>> 16) & 255, v >>> 24]);
+    const u16 = s => { const a = new Uint8Array(s.length * 2); for (let i = 0; i < s.length; i++) { a[2 * i] = s.charCodeAt(i) & 255; a[2 * i + 1] = s.charCodeAt(i) >> 8; } return a; };
+    const join = parts => { const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0)); let o = 0; for (const p of parts) { out.set(p, o); o += p.length; } return out; };
+    const blank = (w, h) => {
+        const c = document.createElement('canvas');
+        c.width = Math.max(1, Math.round(w)); c.height = Math.max(1, Math.round(h));
+        const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+        return c;
+    };
+    function bounds(c) {
+        const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+        let x0 = c.width, y0 = c.height, x1 = 0, y1 = 0;
+        for (let y = 0; y < c.height; y++) for (let x = 0; x < c.width; x++)
+            if (d[(y * c.width + x) * 4 + 1] < 235) { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+        return x1 < x0 ? [0, 0, c.width, c.height] : [x0, y0, x1 - x0 + 1, y1 - y0 + 1];
+    }
+    // 8-bit palette PNG (like TI-Planet's): 32 grays + a 6x6x6 colour cube, much smaller than canvas output
+    const CRC = Array.from({ length: 256 }, (_, n) => { for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1; return n >>> 0; });
+    const be32 = v => u32(v).reverse();
+    function chunk(type, data) {
+        const body = join([Uint8Array.from(type, c => c.charCodeAt(0)), data]);
+        let c = 0xffffffff; for (const x of body) c = CRC[(c ^ x) & 255] ^ (c >>> 8);
+        return join([be32(data.length), body, be32((c ^ 0xffffffff) >>> 0)]);
+    }
+    async function png(c) {
+        const w = c.width, h = c.height, p = c.getContext('2d').getImageData(0, 0, w, h).data;
+        const pal = [];
+        for (let i = 0; i < 32; i++) { const v = Math.round(i * 255 / 31); pal.push(v, v, v); }
+        for (let r = 0; r < 6; r++) for (let g = 0; g < 6; g++) for (let b = 0; b < 6; b++) pal.push(r * 51, g * 51, b * 51);
+        const raw = new Uint8Array((w + 1) * h);
+        for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+            const i = (y * w + x) * 4, r = p[i], g = p[i + 1], b = p[i + 2];
+            raw[y * (w + 1) + 1 + x] = Math.max(r, g, b) - Math.min(r, g, b) < 24
+                ? Math.round((r + g + b) * 31 / 765)
+                : 32 + Math.round(r / 51) * 36 + Math.round(g / 51) * 6 + Math.round(b / 51);
+        }
+        const z = new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new CompressionStream('deflate'))).arrayBuffer());
+        return join([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
+            chunk('IHDR', join([be32(w), be32(h), new Uint8Array([8, 3, 0, 0, 0])])),
+            chunk('PLTE', new Uint8Array(pal)), chunk('IDAT', z), chunk('IEND', new Uint8Array(0))]);
+    }
+    async function sources(files) {
+        const pages = [];
+        for (const f of files) {
+            if (f.type.startsWith('image/')) {
+                pages.push(async () => {
+                    const b = await createImageBitmap(f), k = Math.min(1, 1600 / b.width), c = blank(b.width * k, b.height * k);
+                    c.getContext('2d').drawImage(b, 0, 0, c.width, c.height); return c;
+                });
+                continue;
+            }
+            await loadScript(PDFJS + 'pdf.min.js'); await loadScript(PDFJS + 'pdf.worker.min.js');
+            const pdf = await pdfjsLib.getDocument({ data: await f.arrayBuffer(), isEvalSupported: false }).promise;
+            for (let n = 1; n <= pdf.numPages; n++) pages.push(async () => {
+                const page = await pdf.getPage(n), vp = page.getViewport({ scale: 1600 / page.getViewport({ scale: 1 }).width });
+                const c = blank(vp.width, vp.height);
+                await page.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise; return c;
+            });
+        }
+        return pages;
+    }
+    const iconPng = async () => {
+        const c = blank(38, 38), g = c.getContext('2d');
+        g.fillStyle = '#c62828'; g.fillRect(0, 0, 38, 38);
+        g.fillStyle = '#fff'; g.font = 'bold 14px sans-serif'; g.textAlign = 'center'; g.fillText('PDF', 19, 24);
+        return png(c);
+    };
+    const clean = s => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^A-Za-z0-9]+/g, '_').replace(/^[^A-Za-z]+|_+$/g, '').slice(0, 16) || 'Document';
+    // "1-3, 7" -> page indexes; empty means all
+    function pick(text, total) {
+        if (!text.trim()) return [...Array(total).keys()];
+        const out = [];
+        for (const part of text.split(',')) {
+            const m = part.trim().match(/^(\d+)(?:\s*-\s*(\d+))?$/);
+            if (!m || +m[1] < 1 || +(m[2] || m[1]) > total || +(m[2] || m[1]) < +m[1])
+                throw new Error('Bad page range "' + part.trim() + '" (document has ' + total + ' pages)');
+            for (let n = +m[1]; n <= +(m[2] || m[1]); n++) out.push(n - 1);
+        }
+        return out;
+    }
+    function prepare(src, o) {
+        if (o.rotate) {
+            const r = blank(src.height, src.width), g = r.getContext('2d');
+            g.translate(r.width / 2, r.height / 2); g.rotate(o.rotate * Math.PI / 180);
+            g.drawImage(src, -src.width / 2, -src.height / 2); src = r;
+        }
+        return [src, o.crop ? bounds(src) : [0, 0, src.width, src.height]];
+    }
+    function scaled([src, [x, y, bw, bh]], w, o) {
+        const c = blank(w, bh * w / bw), g = c.getContext('2d');
+        g.imageSmoothingQuality = 'high'; g.drawImage(src, x, y, bw, bh, 0, 0, c.width, c.height);
+        if (o.tone === 'color' && !o.invert && !o.bold) return c;
+        const img = g.getImageData(0, 0, c.width, c.height), d = img.data;
+        for (let i = 0; i < d.length; i += 4) {
+            const grey = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+            for (let k = 0; k < 3; k++) {
+                let p = o.tone === 'color' ? d[i + k] : o.tone === 'bw' ? (grey < 170 ? 0 : 255) : grey;
+                if (o.bold) p = Math.max(0, Math.min(255, 255 - (255 - p) * 1.5));
+                d[i + k] = o.invert ? 255 - p : p;
+            }
+        }
+        g.putImageData(img, 0, 0);
+        return c;
+    }
+    async function convert(inputs, o, progress) {
+        const base = clean(o.name || inputs[0].name.replace(/\.\w+$/, ''));
+        const all = await sources(inputs), pages = pick(o.range, all.length).map(i => all[i]), images = [];
+        for (let i = 0; i < pages.length; i++) {
+            progress('Converting page ' + (i + 1) + ' of ' + pages.length);
+            const ready = prepare(await pages[i](), o);
+            images.push({ S: await png(scaled(ready, 320, o)), B: await png(scaled(ready, o.detail, o)) });
+        }
+        const total = images.length, biggest = Math.max(...images.map(p => p.S.length + p.B.length));
+        const group = Math.max(1, Math.min(o.perApp, Math.floor(1.8 * 1048576 / biggest)));
+        const icon = await iconPng(), apps = [], names = [];
+        for (let low = 1; low <= total; low += group)
+            names.push(total > group ? base + ' ' + low + '_' + Math.min(total, low + group - 1) : base);
+        const note = u16('PDF viewer\nPress Help in the document for the controls.\n');
+        for (let a = 0; a < names.length; a++) {
+            const low = a * group, count = Math.min(group, total - low), name = names[a];
+            const code = VIEWER.replace('__N__', count).replace('__PREV__', names[a - 1] || '')
+                .replace('__NEXT__', names[a + 1] || '').replace('__HD__', o.detail);
+            const file = (n, data) => new File([data], n, { type: 'application/octet-stream' });
+            const files = [file(name + '.hpapp', b64(DESC)), file(name + '.hpappnote', note),
+                file(name + '.hpappprgm', u16(code + '\0')), file('icon.png', icon)];
+            for (let n = 1; n <= count; n++) files.push(file('S' + n + '.png', images[low + n - 1].S), file('B' + n + '.png', images[low + n - 1].B));
+            apps.push({ name, files });
+        }
+        return { apps };
+    }
+    window.pdfToPrime = { convert };
+    const el = id => document.getElementById(id), input = el('pdfToPrimeInput');
+    if (!input) return;
+    let chosen = [], busy = false, turn = 0;
+    const options = () => ({ name: el('pdfName').value, range: el('pdfRange').value, detail: +el('pdfDetail').value,
+        tone: el('pdfTone').value, rotate: +el('pdfRotate').value, perApp: +el('pdfPerApp').value || 20,
+        crop: el('pdfCrop').checked, invert: el('pdfInvert').checked, bold: el('pdfBold').checked });
+    async function preview() {
+        const mine = ++turn;
+        try {
+            if (!chosen.length) return;
+            const o = options(), all = await sources(chosen), list = pick(o.range, all.length);
+            const c = scaled(prepare(await all[list[0]](), o), 320, o);
+            if (mine !== turn) return;
+            const view = el('pdfPreview'), g = view.getContext('2d');
+            g.fillStyle = '#404040'; g.fillRect(0, 0, 320, 240);
+            g.drawImage(c, 0, c.height < 240 ? (240 - c.height) / 2 : 0);
+            el('pdfInfo').textContent = list.length + ' of ' + all.length + ' pages selected';
+        } catch (error) {
+            if (mine === turn) el('pdfInfo').textContent = error.message;
+        }
+    }
+    function choose(list) {
+        chosen = Array.from(list).filter(f => f.type === 'application/pdf' || f.type.startsWith('image/'));
+        el('pdfName').value = chosen.length ? clean(chosen[0].name.replace(/\.\w+$/, '')) : '';
+        el('pdfRange').value = '';
+        preview();
+    }
+    async function run(send) {
+        if (busy) return;
+        if (!chosen.length) { input.click(); return; }
+        busy = true;
+        try {
+            log('PDF converter v9 (own viewer)');
+            const out = await convert(chosen, options(), m => { log(m); el('pdfInfo').textContent = m; });
+            const selected = [];
+            for (const app of out.apps) selected.push(await packHPPrimeAppDirectory(app.name + '.hpappdir', app.files));
+            setSelectedFiles(selected, 'pdf converter');
+            const size = Math.round(selected.reduce((n, f) => n + f.size, 0) / 1024);
+            el('pdfInfo').textContent = out.apps.length + ' app(s), ' + size + ' KB ready';
+            if (send && !el('btnSendFiles').disabled) el('btnSendFiles').click();
+            else log('Ready. Press "Send Selected Files".');
+        } catch (error) {
+            logError(error);
+            el('pdfInfo').textContent = error.message;
+        } finally {
+            busy = false;
+        }
+    }
+    el('btnPdfToPrime').addEventListener('click', () => input.click());
+    input.addEventListener('change', () => { choose(input.files); input.value = ''; });
+    const panel = el('pdfPanel');
+    panel.addEventListener('dragover', e => { e.preventDefault(); e.stopPropagation(); });
+    panel.addEventListener('drop', e => { e.preventDefault(); e.stopPropagation(); choose(e.dataTransfer.files); });
+    ['pdfRange', 'pdfTone', 'pdfRotate', 'pdfCrop', 'pdfInvert', 'pdfBold'].forEach(id => el(id).addEventListener('change', preview));
+    el('btnPdfConvert').addEventListener('click', () => run(false));
+    el('btnPdfSend').addEventListener('click', () => run(true));
+})();
