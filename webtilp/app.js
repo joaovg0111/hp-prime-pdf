@@ -8725,31 +8725,6 @@ function getDroppedFiles(event) {
 // CK's .hpappdir representation stores the three core sections separately.
 // The calculator receives one APP payload: BE lengths, unchanged core bytes,
 // then resource sections containing a NUL-terminated UTF-16LE name and bytes.
-// Some .hpappprgm files (TI-Planet's, for one) hold records: variable table, name, flags, source.
-// The calculator needs the source text; sent unchanged, it keeps only the first few bytes.
-function hpPrimeProgramText(data) {
-    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
-    const records = [];
-    let at = 0;
-    while (at + 4 <= data.length) {
-        const length = view.getUint32(at, true);
-        if (!length || length > data.length - at - 4) return data;
-        records.push(data.subarray(at + 4, at + 4 + length));
-        at += 4 + length;
-    }
-    if (at !== data.length || records.length < 2) return data;
-    const decoder = new TextDecoder('utf-16le');
-    let source = decoder.decode(records[records.length - 1]).replace(/\0+$/, '');
-    // Declare the global variables named in the table, as the matching .hpprgm does
-    for (const [, name] of decoder.decode(records[0].subarray(12)).matchAll(/0([A-Za-z_]\w*)/g)) {
-        source = source.replace(new RegExp('^' + name + ':=', 'm'), 'LOCAL ' + name + ':=');
-    }
-    source += '\0';
-    const out = new Uint8Array(source.length * 2);
-    for (let i = 0; i < source.length; i++) new DataView(out.buffer).setUint16(2 * i, source.charCodeAt(i), true);
-    return out;
-}
-
 // Turn a .zip into what can be sent: each .hpappdir inside becomes one app, other files stay files
 async function expandHPPrimeZips(files) {
     const result = [];
@@ -8784,6 +8759,30 @@ async function expandHPPrimeZips(files) {
 }
 
 async function packHPPrimeAppDirectory(folder, files) {
+    // Some .hpappprgm files (TI-Planet's, for one) hold records: variable table, name, flags, source.
+    // The calculator needs the source text; sent unchanged, it keeps only the first few bytes.
+    function hpPrimeProgramText(data) {
+        const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+        const records = [];
+        let at = 0;
+        while (at + 4 <= data.length) {
+            const length = view.getUint32(at, true);
+            if (!length || length > data.length - at - 4) return data;
+            records.push(data.subarray(at + 4, at + 4 + length));
+            at += 4 + length;
+        }
+        if (at !== data.length || records.length < 2) return data;
+        const decoder = new TextDecoder('utf-16le');
+        let source = decoder.decode(records[records.length - 1]).replace(/\0+$/, '');
+        // Declare the global variables named in the table, as the matching .hpprgm does
+        for (const [, name] of decoder.decode(records[0].subarray(12)).matchAll(/0([A-Za-z_]\w*)/g)) {
+            source = source.replace(new RegExp('^' + name + ':=', 'm'), 'LOCAL ' + name + ':=');
+        }
+        source += '\0';
+        const out = new Uint8Array(source.length * 2);
+        for (let i = 0; i < source.length; i++) new DataView(out.buffer).setUint16(2 * i, source.charCodeAt(i), true);
+        return out;
+    }
     const invalid = () => new Error(tFormat('hp_prime_app_folder_invalid', { folder }));
     if (!/\.hpappdir$/i.test(folder)) throw invalid();
     const appName = folder.slice(0, -9);
@@ -14633,7 +14632,7 @@ async function receiveSharpDump(includeBoot, receipt) {
         if (!chosen.length) { input.click(); return; }
         busy = true;
         try {
-            log('PDF converter v9 (own viewer)');
+            log('PDF converter v10 (own viewer)');
             const out = await convert(chosen, options(), m => { log(m); el('pdfInfo').textContent = m; });
             const selected = [];
             for (const app of out.apps) selected.push(await packHPPrimeAppDirectory(app.name + '.hpappdir', app.files));
