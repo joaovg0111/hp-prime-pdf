@@ -7187,6 +7187,13 @@ async function connect({ zeroDevice = null } = {}) {
             await connectSharp(null, device);
             return;
         }
+        if (state.pendingHPPrimeUsbDevice) {
+            // Second click: ask for HID access while this click is still fresh
+            const usbDevice = state.pendingHPPrimeUsbDevice;
+            state.pendingHPPrimeUsbDevice = null;
+            await connectHPPrime(true, usbDevice);
+            return;
+        }
         const wantsGrayLink = String(state.settings?.cableModel ?? 'auto') === CABLE_GRAYLINK;
         if (!wantsGrayLink && state.pendingEvoUsbDevice) {
             // Request directly from this fresh click, before module loading or
@@ -7239,7 +7246,23 @@ async function connect({ zeroDevice = null } = {}) {
                 return;
             }
             if (detectedFamily === DEVICE_FAMILY_HP_PRIME) {
-                await connectHPPrime(true, device);
+                try {
+                    await connectHPPrime(true, device);
+                } catch (error) {
+                    if (error?.name !== 'SecurityError') throw error;
+                    // The USB chooser used up the click. Reuse an earlier HID grant if there is one.
+                    const allowed = await getAuthorizedHPPrimeDevices(device);
+                    if (allowed.length === 1) {
+                        state.authorizedDevice = allowed[0];
+                        await connectHPPrime(false, device);
+                        return;
+                    }
+                    state.pendingHPPrimeUsbDevice = device;
+                    const message = 'One more step: click Connect again and choose your HP Prime.';
+                    log(message);
+                    alert(message);
+                    setStatus('status_select_device', false);
+                }
                 return;
             }
             if (detectedFamily === DEVICE_FAMILY_TI) {
