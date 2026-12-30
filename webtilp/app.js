@@ -13484,6 +13484,23 @@ async function silentReconnectAfterNspireTransfer() {
 
 function bindEvents() {
     els.btnConnect.addEventListener('click', connect);
+    // HID only, asked for straight from the click: the one permission a Prime needs
+    document.querySelectorAll?.('[data-hp-connect]').forEach(button => button.addEventListener('click', async () => {
+        if (state.connectInProgress || state.connected || state.progressOps?.size) return;
+        state.connectInProgress = true;
+        try {
+            state.pendingHPPrimeUsbDevice = null;
+            await connectHPPrime(true);
+        } catch (error) {
+            if (!error?.silent) {
+                logError(error);
+                alert('HP Prime: ' + (error?.message || error));
+                setStatus('status_select_device', false);
+            }
+        } finally {
+            state.connectInProgress = false;
+        }
+    }));
     if (els.btnNuke) {
         els.btnNuke.addEventListener('click', nukeConnection);
     }
